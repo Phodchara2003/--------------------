@@ -115,10 +115,10 @@ SYMBOL_SPECIFIC_LOTS = lot_config.get('symbol_specific_lots', {})
 # --- การตั้งค่าระบบแก้ไม้ ---
 hedge_config = config.get('hedge_management', {})
 HEDGE_ENABLED = hedge_config.get('enabled', True)
-HEDGE_LOSS_THRESHOLD = hedge_config.get('loss_threshold_pips', 20)  # เปลี่ยนเป็น 20
-HEDGE_LOT_MULTIPLIER = hedge_config.get('lot_multiplier', 1.0)  # แก้ไขชื่อตัวแปร
-HEDGE_MAX_LEVELS = hedge_config.get('max_levels', 5)
-HEDGE_BREAK_EVEN_ENABLED = hedge_config.get('break_even_enabled', False)
+HEDGE_LOSS_THRESHOLD = hedge_config.get('loss_threshold_pips', 20)  # ขาดทุนกี่ pips ก่อนแก้ไม้
+HEDGE_MULTIPLIER = hedge_config.get('lot_multiplier', 1.5)  # ล็อตแก้ไม้เป็นกี่เท่า
+HEDGE_MAX_LEVELS = hedge_config.get('max_levels', 3)  # แก้ไม้ได้สูงสุดกี่เลเวล
+HEDGE_BREAK_EVEN_ENABLED = hedge_config.get('break_even_enabled', True)  # ปิดทั้งหมดเมื่อ break even
 
 # --- ฟังก์ชันคำนวณล็อตตามความเสี่ยง ---
 def calc_lot(sl_pips, symbol):
@@ -374,6 +374,17 @@ def execute_hedge(symbol, original_position):
         symbol_info = mt5.symbol_info(symbol)
         point = symbol_info.point
         
+        # ตรวจสอบ stop level และ freeze level
+        stop_level = getattr(symbol_info, 'trade_stops_level', 0)
+        if stop_level is None:
+            stop_level = 0
+        stop_level = stop_level * point
+        
+        freeze_level = getattr(symbol_info, 'trade_freeze_level', 0)
+        if freeze_level is None:
+            freeze_level = 0
+        freeze_level = freeze_level * point
+        
         # กำหนดทิศทางตรงข้าม
         if original_position.type == mt5.POSITION_TYPE_BUY:
             hedge_type = mt5.ORDER_TYPE_SELL
@@ -383,7 +394,7 @@ def execute_hedge(symbol, original_position):
             price = mt5.symbol_info_tick(symbol).ask
         
         # คำนวณล็อตแก้ไม้
-        hedge_lot = original_position.volume * HEDGE_LOT_MULTIPLIER
+        hedge_lot = original_position.volume * HEDGE_MULTIPLIER
         hedge_lot = min(hedge_lot, MAXIMUM_LOT_VALUE)  # ไม่เกินล็อตสูงสุด
         hedge_lot = max(MINIMUM_LOT_VALUE, hedge_lot)  # ไม่ต่ำกว่าล็อตขั้นต่ำ
         
@@ -392,12 +403,26 @@ def execute_hedge(symbol, original_position):
         hedge_lot = round(hedge_lot / lot_step) * lot_step
         
         # กำหนด SL และ TP สำหรับการแก้ไม้
+        min_distance = max(stop_level, freeze_level, 10 * point)  # ระยะขั้นต่ำ
+        
         if hedge_type == mt5.ORDER_TYPE_BUY:
-            sl = price - (HEDGE_LOSS_THRESHOLD * point)
-            tp = price + (HEDGE_LOSS_THRESHOLD * 0.8 * point)  # TP ใกล้หน่อย
+            sl = price - max(min_distance, HEDGE_LOSS_THRESHOLD * point)
+            tp = price + max(min_distance, HEDGE_LOSS_THRESHOLD * 0.8 * point)
         else:
-            sl = price + (HEDGE_LOSS_THRESHOLD * point)
-            tp = price - (HEDGE_LOSS_THRESHOLD * 0.8 * point)
+            sl = price + max(min_distance, HEDGE_LOSS_THRESHOLD * point)
+            tp = price - max(min_distance, HEDGE_LOSS_THRESHOLD * 0.8 * point)
+        
+        # ตรวจสอบความถูกต้องของ SL และ TP อีกครั้ง
+        if hedge_type == mt5.ORDER_TYPE_BUY:
+            if price - sl < stop_level:
+                sl = price - stop_level if stop_level > 0 else price - 10 * point
+            if tp - price < stop_level:
+                tp = price + stop_level if stop_level > 0 else price + 10 * point
+        else:
+            if sl - price < stop_level:
+                sl = price + stop_level if stop_level > 0 else price + 10 * point
+            if price - tp < stop_level:
+                tp = price - stop_level if stop_level > 0 else price - 10 * point
         
         request = {
             "action": mt5.TRADE_ACTION_DEAL,
@@ -413,6 +438,9 @@ def execute_hedge(symbol, original_position):
             "type_time": mt5.ORDER_TIME_GTC,
             "type_filling": mt5.ORDER_FILLING_IOC,
         }
+        
+        print(f"🔄 Hedge order details: {hedge_type} {hedge_lot} lots, Price: {price:.5f}, SL: {sl:.5f}, TP: {tp:.5f}")
+        print(f"🔄 Stop level: {stop_level/point:.1f} pips, Min distance used: {min_distance/point:.1f} pips")
         
         result = mt5.order_send(request)
         if result.retcode == mt5.TRADE_RETCODE_DONE:
@@ -625,7 +653,7 @@ def show_hedge_settings():
     print("="*50)
     print(f"🔹 Hedge enabled: {HEDGE_ENABLED}")
     print(f"🔹 Loss threshold: {HEDGE_LOSS_THRESHOLD} pips")
-    print(f"🔹 Lot multiplier: {HEDGE_LOT_MULTIPLIER}x")
+    print(f"🔹 Lot multiplier: {HEDGE_MULTIPLIER}x")
     print(f"🔹 Max levels: {HEDGE_MAX_LEVELS}")
     print(f"🔹 Break even close: {HEDGE_BREAK_EVEN_ENABLED}")
     print("="*50 + "\n")
@@ -642,10 +670,10 @@ def update_hedge_settings():
         
         hedge_config = config.get('hedge_management', {})
         HEDGE_ENABLED = hedge_config.get('enabled', True)
-        HEDGE_LOSS_THRESHOLD = hedge_config.get('loss_threshold_pips', 30)
-        HEDGE_MULTIPLIER = hedge_config.get('lot_multiplier', 1.0)
-        HEDGE_MAX_LEVELS = hedge_config.get('max_levels', 5)
-        HEDGE_BREAK_EVEN_ENABLED = hedge_config.get('break_even_enabled', False)
+        HEDGE_LOSS_THRESHOLD = hedge_config.get('loss_threshold_pips', 20)
+        HEDGE_MULTIPLIER = hedge_config.get('lot_multiplier', 1.5)
+        HEDGE_MAX_LEVELS = hedge_config.get('max_levels', 3)
+        HEDGE_BREAK_EVEN_ENABLED = hedge_config.get('break_even_enabled', True)
         
         print("✅ อัปเดตการตั้งค่าระบบแก้ไม้เรียบร้อย")
         show_hedge_settings()
@@ -732,16 +760,15 @@ def show_current_positions():
     
     print("="*60 + "\n")
 
-def close_position_by_ticket(ticket, reason="profit taking"):
+def close_position_by_ticket(ticket, symbol, reason="profit taking"):
     """
-    ปิดออเดอร์ตาม ticket number - แก้ไขแล้ว
+    ปิดออเดอร์ตาม ticket number
     """
     pos = mt5.positions_get(ticket=ticket)
     if not pos:
         return False
     
     pos = pos[0]  # เพราะ positions_get คืนค่าเป็น tuple
-    symbol = pos.symbol  # ดึง symbol จากออเดอร์
     
     # คำนวณกำไรก่อนปิด
     symbol_info = mt5.symbol_info(symbol)
@@ -766,7 +793,7 @@ def close_position_by_ticket(ticket, reason="profit taking"):
         "position": ticket,
         "price": price,
         "deviation": 20,
-        "magic": pos.magic,  # ใช้ magic เดิมของออเดอร์
+        "magic": 123456,
         "comment": f"close: {reason}",
         "type_time": mt5.ORDER_TIME_GTC,
         "type_filling": mt5.ORDER_FILLING_IOC,
@@ -774,13 +801,13 @@ def close_position_by_ticket(ticket, reason="profit taking"):
     
     result = mt5.order_send(close_request)
     if result.retcode == mt5.TRADE_RETCODE_DONE:
-        print(f"✅ Position {ticket} closed successfully. Profit: {profit_pips:.1f} pips. Reason: {reason}")
+        print(f"Position {ticket} closed successfully. Profit: {profit_pips:.1f} pips. Reason: {reason}")
         # Log การปิดออเดอร์
         order_type_str = "buy" if pos.type == mt5.POSITION_TYPE_BUY else "sell"
         log_trade(symbol, order_type_str, pos.price_open, pos.sl, pos.tp, pos.volume, ticket, f"closed_{reason}", profit_pips)
         return True
     else:
-        print(f"❌ Failed to close position {ticket}. Error: {result.comment}")
+        print(f"Failed to close position {ticket}. Error: {result.comment}")
         return False
 
 def log_trade(symbol, order_type, price, sl, tp, volume, ticket, result, profit=None):
@@ -809,19 +836,9 @@ mt5.initialize()
 def open_order(order_type, symbol):
     if order_type == "buy":
         mt5_order_type = mt5.ORDER_TYPE_BUY
-        if already_has_order("sell", symbol):
-            print(f"Cannot open BUY for {symbol} because SELL is already open.")
-            return
     elif order_type == "sell":
         mt5_order_type = mt5.ORDER_TYPE_SELL
-        if already_has_order("buy", symbol):
-            print(f"Cannot open SELL for {symbol} because BUY is already open.")
-            return
     else:
-        return
-
-    if already_has_order(order_type, symbol):
-        print(f"Already has an order of type {order_type} for {symbol}. Skipping.")
         return
 
     symbol_info = mt5.symbol_info(symbol)
@@ -867,7 +884,7 @@ def open_order(order_type, symbol):
         "sl": sl,
         "tp": tp,
         "deviation": deviation,
-        "magic": MAGIC_NUMBER,
+        "magic": 123456,
         "comment": "Python script",
         "type_time": mt5.ORDER_TIME_GTC,
         "type_filling": mt5.ORDER_FILLING_FOK,
@@ -986,210 +1003,6 @@ def analyze_trades(deep=False):
    update_hedge_settings()
 """
 
-# เพิ่มฟังก์ชันแก้ไม้ที่ปรับปรุงแล้ว
-
-def improved_hedge_system(symbol):
-    """
-    ระบบแก้ไม้ที่ปรับปรุงแล้ว - ตรวจสอบและเปิดออเดอร์แก้ไม้อย่างละเอียด
-    """
-    if not HEDGE_ENABLED:
-        return
-
-    # ดึงออเดอร์ทั้งหมดของ symbol
-    all_positions = mt5.positions_get(symbol=symbol)
-    if not all_positions:
-        return
-
-    # Filter ออเดอร์หลักและออเดอร์แก้ไม้ด้วย magic number
-    main_positions = [pos for pos in all_positions if getattr(pos, 'magic', None) == MAGIC_NUMBER]
-    hedge_positions = [pos for pos in all_positions if getattr(pos, 'magic', None) == HEDGE_MAGIC_NUMBER]
-
-    symbol_info = mt5.symbol_info(symbol)
-    point = symbol_info.point
-
-    print(f"\n🔄 ตรวจสอบระบบแก้ไม้สำหรับ {symbol}:")
-    print(f"📊 ออเดอร์หลัก: {len(main_positions)} ออเดอร์")
-    print(f"📊 ออเดอร์แก้ไม้: {len(hedge_positions)} ออเดอร์")
-
-    for main_pos in main_positions:
-        # คำนวณขาดทุนปัจจุบัน
-        if main_pos.type == mt5.POSITION_TYPE_BUY:
-            current_price = mt5.symbol_info_tick(symbol).bid
-            loss_pips = (main_pos.price_open - current_price) / point
-        else:
-            current_price = mt5.symbol_info_tick(symbol).ask
-            loss_pips = (current_price - main_pos.price_open) / point
-
-        print(f"🔹 ออเดอร์ {main_pos.ticket}: {loss_pips:.1f} pips")
-
-        # ถ้าขาดทุนเกินเกณฑ์
-        if loss_pips >= HEDGE_LOSS_THRESHOLD:
-            # นับจำนวนออเดอร์แก้ไม้ที่เกี่ยวข้องกับออเดอร์หลักนี้
-            related_hedges = 0
-            for hedge_pos in hedge_positions:
-                if ((main_pos.type == mt5.POSITION_TYPE_BUY and hedge_pos.type == mt5.POSITION_TYPE_SELL) or
-                    (main_pos.type == mt5.POSITION_TYPE_SELL and hedge_pos.type == mt5.POSITION_TYPE_BUY)):
-                    related_hedges += 1
-
-            expected_hedges = min(int(loss_pips / HEDGE_LOSS_THRESHOLD), HEDGE_MAX_LEVELS)
-
-            print(f"⚡ ขาดทุน {loss_pips:.1f} pips - ควรมีแก้ไม้ {expected_hedges} ตัว, มีอยู่ {related_hedges} ตัว")
-
-            if related_hedges < expected_hedges and related_hedges < HEDGE_MAX_LEVELS:
-                hedge_type = mt5.POSITION_TYPE_SELL if main_pos.type == mt5.POSITION_TYPE_BUY else mt5.POSITION_TYPE_BUY
-                hedge_lot = main_pos.volume * HEDGE_LOT_MULTIPLIER
-                hedge_lot = max(symbol_info.volume_min, hedge_lot)
-                hedge_lot = min(MAXIMUM_LOT_VALUE, hedge_lot)
-                hedge_lot = round(hedge_lot / symbol_info.volume_step) * symbol_info.volume_step
-
-                print(f"🚀 เปิดออเดอร์แก้ไม้เพิ่ม: {'SELL' if hedge_type == mt5.POSITION_TYPE_SELL else 'BUY'} {hedge_lot} lots")
-                result = open_hedge_position(symbol, hedge_type, hedge_lot, f"Hedge Level {related_hedges + 1}")
-
-                if result:
-                    print(f"✅ เปิดออเดอร์แก้ไม้สำเร็จ: Ticket {result}")
-                else:
-                    print(f"❌ เปิดออเดอร์แก้ไม้ไม่สำเร็จ")
-
-def open_hedge_position(symbol, order_type, lot, comment):
-    """
-    เปิดออเดอร์แก้ไม้ - แก้ไขแล้ว
-    """
-    try:
-        tick = mt5.symbol_info_tick(symbol)
-        if not tick:
-            return False
-            
-        if order_type == mt5.POSITION_TYPE_BUY:
-            price = tick.ask
-            tp = price + (tp_pips * mt5.symbol_info(symbol).point)
-            sl = price - (sl_pips * mt5.symbol_info(symbol).point)
-        else:
-            price = tick.bid
-            tp = price - (tp_pips * mt5.symbol_info(symbol).point)
-            sl = price + (sl_pips * mt5.symbol_info(symbol).point)
-        
-        request = {
-            "action": mt5.TRADE_ACTION_DEAL,
-            "symbol": symbol,
-            "volume": lot,
-            "type": mt5.ORDER_TYPE_BUY if order_type == mt5.POSITION_TYPE_BUY else mt5.ORDER_TYPE_SELL,
-            "price": price,
-            "tp": tp,
-            "sl": sl,
-            "magic": HEDGE_MAGIC_NUMBER,  # ใช้ Magic Number แยก
-            "comment": comment,
-            "type_time": mt5.ORDER_TIME_GTC,
-            "type_filling": mt5.ORDER_FILLING_IOC,
-        }
-        
-        result = mt5.order_send(request)
-        
-        if result.retcode == mt5.TRADE_RETCODE_DONE:
-            order_type_str = "BUY" if order_type == mt5.POSITION_TYPE_BUY else "SELL"
-            print(f"✅ Hedge order opened: {order_type_str} {lot} lots at {price}")
-            log_trade(symbol, order_type_str.lower(), price, sl, tp, lot, result.order, comment)
-            return result.order
-        else:
-            print(f"❌ Error opening hedge: {result.retcode}")
-            return False
-            
-    except Exception as e:
-        print(f"❌ Exception in open_hedge_position: {e}")
-        return False
-
-def check_hedge_break_even(symbol):
-    """
-    ตรวจสอบและปิดออเดอร์เมื่อรวมกันแล้ว break even
-    """
-    if not HEDGE_BREAK_EVEN_ENABLED:
-        return
-        
-    main_positions = mt5.positions_get(symbol=symbol, magic=MAGIC_NUMBER)
-    hedge_positions = mt5.positions_get(symbol=symbol, magic=HEDGE_MAGIC_NUMBER)
-    
-    if not main_positions or not hedge_positions:
-        return
-        
-    total_profit = 0
-    total_positions = []
-    
-    # รวมกำไร/ขาดทุนจากออเดอร์หลัก
-    if main_positions:
-        for pos in main_positions:
-            total_profit += pos.profit
-            total_positions.append(pos)
-    
-    # รวมกำไร/ขาดทุนจากออเดอร์แก้ไม้
-    if hedge_positions:
-        for pos in hedge_positions:
-            total_profit += pos.profit
-            total_positions.append(pos)
-    
-    print(f"💰 P&L รวมทั้งหมด: ${total_profit:.2f}")
-    
-    # ถ้ารวมกันแล้วเกือบ break even หรือได้กำไรเล็กน้อย
-    if total_profit >= -2.0:  # ขาดทุนไม่เกิน $2 หรือได้กำไร
-        print(f"🎯 ถึงจุด Break Even! กำลังปิดออเดอร์ทั้งหมด...")
-        
-        for pos in total_positions:
-            close_result = close_position_by_ticket(pos.ticket, "Break Even Auto Close")
-            if close_result:
-                print(f"✅ ปิดออเดอร์ {pos.ticket} สำเร็จ")
-            else:
-                print(f"❌ ปิดออเดอร์ {pos.ticket} ไม่สำเร็จ")
-
-# เพิ่มในลูปหลัก
-def main_loop():
-    """ลูปหลักที่ปรับปรุงแล้ว"""
-    cycle = 0
-    
-    while True:
-        try:
-            cycle += 1
-            print(f"\n{'='*60}")
-            print(f"🔄 CYCLE {cycle} - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
-            print(f"{'='*60}")
-            
-            # ตรวจสอบการเชื่อมต่อ
-            if not mt5.terminal_info().connected:
-                print("❌ การเชื่อมต่อขาดหาย กำลังเชื่อมต่อใหม่...")
-                if not initialize_mt5():
-                    time.sleep(30)
-                    continue
-            
-            # ตรวจสอบ drawdown
-            if check_drawdown():
-                print("⛔ เกิน Max Drawdown - หยุดเทรด")
-                time.sleep(60)
-                continue
-            
-            for symbol in symbols:
-                # แสดงสถานะปัจจุบัน
-                if cycle % 10 == 0:
-                    show_current_positions()
-                
-                # ระบบจัดการกำไร
-                manage_profit_positions(symbol)
-                
-                # ระบบแก้ไม้ที่ปรับปรุงแล้ว
-                improved_hedge_system(symbol)
-                
-                # ตรวจสอบ break even
-                check_hedge_break_even(symbol)
-                
-                # เทรดปกติ (ถ้ายังไม่เกิน max trades)
-                current_positions = mt5.positions_get(symbol=symbol, magic=MAGIC_NUMBER)
-                if not current_positions or len(current_positions) < max_open_trades:
-                    # เรียกฟังก์ชันเทรดปกติของคุณที่นี่
-                    pass
-            
-            # พักระหว่างรอบ
-            time.sleep(10)  # ลดเวลาพักเพื่อตรวจสอบบ่อยขึ้น
-            
-        except Exception as e:
-            print(f"❌ Error in main loop: {e}")
-            time.sleep(30)
-
 try:
     loop_count = 0
     while True:
@@ -1212,11 +1025,9 @@ try:
             # --- จัดการกำไรก่อน (ปิดออเดอร์ที่มีกำไรดี) ---
             manage_profit_positions(symbol)
             
-            # --- ระบบแก้ไม้ที่ปรับปรุงแล้ว (เพิ่มบรรทัดนี้) ---
-            improved_hedge_system(symbol)
-            
-            # --- ตรวจสอบ break even (เพิ่มบรรทัดนี้) ---
-            check_hedge_break_even(symbol)
+            # --- ระบบแก้ไม้ ---
+            check_hedge_opportunity(symbol)
+            check_break_even_close(symbol)
             
             # --- Trailing stop ---
             trailing_stop(symbol)
@@ -1271,11 +1082,13 @@ try:
             trend = detect_trend(df, lookback=3)
             buy_signals = [s for s in signals if s.startswith('buy')]
             sell_signals = [s for s in signals if s.startswith('sell')]
-            print(f"Trend: {trend}, Buy signals: {buy_signals}, Sell signals: {sell_signals}, Orders: buy={already_has_order('buy', symbol)}, sell={already_has_order('sell', symbol)}")
+            print(f"Trend: {trend}, Buy signals: {buy_signals}, Sell signals: {sell_signals}")
+            
             if trend == 'sideway':
                 print("Sideway, skip trade.")
                 continue
-            # BUY: ต้องมีสัญญาณ >= 1
+                
+            # BUY: ต้องมีสัญญาณ >= 1 และไม่มี BUY อยู่แล้ว (ยอมให้มี SELL ได้สำหรับแก้ไม้)
             if (
                 trend == 'up'
                 and len(buy_signals) >= 1
@@ -1283,7 +1096,7 @@ try:
             ):
                 print("Open BUY!")
                 open_order("buy", symbol)
-            # SELL: ต้องมีสัญญาณ >= 1
+            # SELL: ต้องมีสัญญาณ >= 1 และไม่มี SELL อยู่แล้ว (ยอมให้มี BUY ได้สำหรับแก้ไม้)
             elif (
                 trend == 'down'
                 and len(sell_signals) >= 1
@@ -1296,4 +1109,4 @@ try:
         time.sleep(60)  # ลดเหลือ 1 นาที เพื่อเช็คกำไรบ่อยขึ้น
 except KeyboardInterrupt:
     print("\nBot stopped by user.")
-    mt5.shutdown()
+    mt5.shutdown() 
